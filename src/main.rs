@@ -1217,6 +1217,23 @@ fn render_derived_fields(
         ));
     }
 
+    let has_explicit_year = entry
+        .get_as::<String>("year")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_explicit_year {
+        if let Some((year, month, day)) = parse_date_parts(entry, "date") {
+            if let Some(day) = day {
+                out.push_str(&format!("{indent}\\field{{day}}{{{day}}}\n"));
+            }
+            if let Some(month) = month {
+                out.push_str(&format!("{indent}\\field{{month}}{{{month}}}\n"));
+            }
+            out.push_str(&format!("{indent}\\field{{year}}{{{year}}}\n"));
+            out.push_str(&format!("{indent}\\field{{dateera}}{{ce}}\n"));
+        }
+    }
+
     if let Ok(title) = entry.get_as::<String>("title") {
         if !title.trim().is_empty() {
             out.push_str(&format!(
@@ -1649,7 +1666,15 @@ fn split_name_parts(value: &str) -> Vec<String> {
 }
 
 fn escape_name_value(value: &str) -> String {
-    value.replace('%', "\\%")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '%' => escaped.push_str("\\%"),
+            '&' => escaped.push_str("\\&"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn canonical_people(people: &[Person]) -> String {
@@ -1946,6 +1971,7 @@ fn escape_bbl_value(value: &str) -> String {
     for ch in value.chars() {
         match ch {
             '%' => escaped.push_str("\\%"),
+            '&' => escaped.push_str("\\&"),
             _ => escaped.push(ch),
         }
     }
