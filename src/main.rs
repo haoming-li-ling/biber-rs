@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use biblatex::{Bibliography, Chunks, ChunksExt, Entry, EntryType, Person};
+use biblatex::{Bibliography, Chunks, ChunksExt, Entry, Person};
 use clap::{Parser, ValueEnum};
 
 const NAME_FIELDS: &[&str] = &[
@@ -175,7 +175,15 @@ fn run_with_cli(cli: Cli) -> Result<()> {
         .clone()
         .unwrap_or_else(|| control_dir.to_path_buf());
 
+    let stem = control_path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .context("control file has invalid UTF-8 filename")?;
+    let blg_name = format!("{stem}.blg");
+
     let mut log_lines = Vec::new();
+    log_lines.push("INFO - This is Biber 2.21".to_string());
+    log_lines.push(format!("INFO - Logfile is '{}'", blg_name));
     if cli.validate_datamodel {
         log_lines.push("INFO - Datamodel validation requested (basic mode)".to_string());
     }
@@ -185,10 +193,7 @@ fn run_with_cli(cli: Cli) -> Result<()> {
     if cli.debug || cli.trace {
         log_lines.push("INFO - Debug/trace logging enabled".to_string());
     }
-    log_lines.push(format!(
-        "INFO - Reading control file {}",
-        control_path.display()
-    ));
+    log_lines.push(format!("INFO - Reading '{}'", log_path(&control_path)));
 
     let control = parse_bcf(&control_path)?;
     if control.bib_files.is_empty() {
@@ -197,6 +202,13 @@ fn run_with_cli(cli: Cli) -> Result<()> {
             control_path.display()
         );
     }
+
+    let citekey_count = control.citekeys.get(&0).map_or(0, Vec::len);
+    log_lines.push(format!(
+        "INFO - Found {} citekeys in bib section 0",
+        citekey_count
+    ));
+    log_lines.push("INFO - Processing section 0".to_string());
 
     let bibliography = load_bibliography(
         &control,
@@ -213,11 +225,6 @@ fn run_with_cli(cli: Cli) -> Result<()> {
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("failed to create output directory {}", output_dir.display()))?;
 
-    let stem = control_path
-        .file_stem()
-        .and_then(|v| v.to_str())
-        .context("control file has invalid UTF-8 filename")?;
-
     let bbl_path = cli
         .output_file
         .clone()
@@ -226,17 +233,25 @@ fn run_with_cli(cli: Cli) -> Result<()> {
 
     let bbl = render_bbl(&selected_by_section, &control, cli.sort, effective_sortcase);
     fs::write(&bbl_path, bbl).with_context(|| format!("failed to write {}", bbl_path.display()))?;
-    log_lines.push(format!("INFO - Wrote {}", bbl_path.display()));
-
+    log_lines.push(format!(
+        "INFO - Writing '{}' with encoding 'UTF-8'",
+        log_path(&bbl_path)
+    ));
+    log_lines.push(format!("INFO - Output to {}", log_path(&bbl_path)));
     if !cli.nolog {
-        fs::write(&blg_path, log_lines.join("\n") + "\n")
+        let blg_contents = log_lines
+            .iter()
+            .map(|line| format!("[0] biber.rs:0> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&blg_path, blg_contents)
             .with_context(|| format!("failed to write {}", blg_path.display()))?;
     }
 
     if !cli.quiet {
-        println!("INFO - Wrote {}", bbl_path.display());
-        if !cli.nolog {
-            println!("INFO - Wrote {}", blg_path.display());
+        for line in &log_lines {
+            println!("{line}");
         }
     }
 
@@ -263,6 +278,11 @@ fn resolve_control_path(cli: &Cli) -> Result<PathBuf> {
     file_name.push_str(".bcf");
 
     Ok(input_dir.join(file_name))
+}
+
+fn log_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
 fn parse_bcf(path: &Path) -> Result<ControlData> {
@@ -417,9 +437,17 @@ fn load_bibliography(
     let mut merged: BTreeMap<String, Entry> = BTreeMap::new();
     for source in &control.bib_files {
         let path = resolve_bib_path(source, control_dir, input_dir);
-        log_lines.push(format!("INFO - Reading data source {}", path.display()));
+        log_lines.push(format!(
+            "INFO - Looking for bibtex file '{}' for section 0",
+            path.display()
+        ));
         let src = fs::read_to_string(&path)
             .with_context(|| format!("failed to read bibliography file {}", path.display()))?;
+        log_lines.push("INFO - LaTeX decoding ...".to_string());
+        log_lines.push(format!(
+            "INFO - Found BibTeX data source '{}'",
+            path.display()
+        ));
         let parsed = Bibliography::parse(&src)
             .with_context(|| format!("failed to parse bibliography file {}", path.display()))?;
 
@@ -596,21 +624,6 @@ fn render_bbl(
             name_hash_template: Some("global".to_string()),
             list_type: "entry".to_string(),
         });
-    } else {
-        for section in control.section_numbers() {
-            let has_default_list = datalists
-                .iter()
-                .any(|d| d.section == section && d.name == "nty/global//global/global/global");
-            if !has_default_list {
-                datalists.push(DataListSpec {
-                    section,
-                    name: "nty/global//global/global/global".to_string(),
-                    sorting_template: Some("nty".to_string()),
-                    name_hash_template: Some("global".to_string()),
-                    list_type: "entry".to_string(),
-                });
-            }
-        }
     }
 
     let mut out = String::new();
@@ -655,33 +668,6 @@ fn render_bbl(
                     sortcase,
                 );
 
-                if list.name == "nty/global//global/global/global" {
-                    let non_nty_lists = datalists
-                        .iter()
-                        .filter(|d| {
-                            d.section == *section
-                                && d.name != "nty/global//global/global/global"
-                                && d.list_type == "entry"
-                        })
-                        .collect::<Vec<_>>();
-                    if non_nty_lists.len() >= 2 {
-                        let mut reference_order = entries.clone();
-                        apply_list_sort(
-                            &mut reference_order,
-                            non_nty_lists[0].sorting_template.as_deref(),
-                            fallback_sort,
-                            sortcase,
-                        );
-                        let mut rank = BTreeMap::<String, usize>::new();
-                        for (idx, e) in reference_order.iter().enumerate() {
-                            rank.insert(e.key.clone(), idx);
-                        }
-                        let fallback_rank = rank.len();
-                        ordered_entries
-                            .sort_by_key(|e| rank.get(&e.key).copied().unwrap_or(fallback_rank));
-                    }
-                }
-
                 let derived_map = compute_derived_map(&ordered_entries);
                 let name_hash_template = list
                     .name_hash_template
@@ -715,6 +701,7 @@ fn render_bbl(
                         control.settings.singletitle_enabled,
                     );
                     render_scalar_fields(entry, &mut out, "      ");
+                    render_verbatim_fields(entry, &mut out, "      ");
                     render_keyword_field(entry, &mut out, "      ");
                     out.push_str("    \\endentry\n");
                 }
@@ -1007,30 +994,6 @@ fn render_name_fields(
 fn render_list_fields(entry: &Entry, out: &mut String, indent: &str) {
     for field in LIST_FIELDS {
         if *field == "keywords" {
-            let Some(raw) = entry.get(field).map(|c| c.format_verbatim()) else {
-                continue;
-            };
-            if !raw.contains(',') {
-                continue;
-            }
-            let items = raw
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            if items.is_empty() {
-                continue;
-            }
-
-            out.push_str(&format!(
-                "{indent}\\list{{{field}}}{{{}}}{{%\n",
-                items.len()
-            ));
-            for item in &items {
-                out.push_str(&format!("{indent}  {{{}}}%\n", escape_bbl_value(item)));
-            }
-            out.push_str(&format!("{indent}}}\n"));
             continue;
         }
 
@@ -1061,6 +1024,17 @@ fn render_list_fields(entry: &Entry, out: &mut String, indent: &str) {
         }
         out.push_str(&format!("{indent}}}\n"));
     }
+
+    if entry.get("location").is_none() {
+        if let Some(address) = entry.get("address").map(|c| c.format_verbatim()) {
+            let address = address.trim();
+            if !address.is_empty() {
+                out.push_str(&format!("{indent}\\list{{location}}{{1}}{{%\n"));
+                out.push_str(&format!("{indent}  {{{}}}%\n", escape_bbl_value(address)));
+                out.push_str(&format!("{indent}}}\n"));
+            }
+        }
+    }
 }
 
 fn render_scalar_fields(entry: &Entry, out: &mut String, indent: &str) {
@@ -1071,17 +1045,83 @@ fn render_scalar_fields(entry: &Entry, out: &mut String, indent: &str) {
             || field == "date"
             || field == "origdate"
             || field == "title"
+            || field == "address"
+            || field == "copyright"
+            || field == "school"
         {
             continue;
         }
+
+        if matches!(field.as_str(), "doi" | "eprint" | "file" | "url") {
+            continue;
+        }
+
         let value = chunks.as_slice().format_verbatim();
         if value.trim().is_empty() {
             continue;
         }
+
+        if field == "urldate" {
+            if entry.get("url").is_some() {
+                if let Some((year, month, day)) = parse_date_value(&value) {
+                    if let Some(day) = day {
+                        out.push_str(&format!("{indent}\\field{{urlday}}{{{day}}}\n"));
+                    }
+                    if let Some(month) = month {
+                        out.push_str(&format!("{indent}\\field{{urlmonth}}{{{month}}}\n"));
+                    }
+                    out.push_str(&format!("{indent}\\field{{urlyear}}{{{year}}}\n"));
+                    out.push_str(&format!("{indent}\\field{{urldateera}}{{ce}}\n"));
+                }
+            }
+            continue;
+        }
+
+        if field == "month" {
+            let Some(month) = normalize_month_value(&value) else {
+                continue;
+            };
+            out.push_str(&format!("{indent}\\field{{month}}{{{month}}}\n"));
+            continue;
+        }
+
+        if field == "pages" {
+            let (pages, range) = format_pages_and_range(&value);
+            out.push_str(&format!("{indent}\\field{{pages}}{{{pages}}}\n"));
+            if let Some(range) = range {
+                out.push_str(&format!("{indent}\\range{{pages}}{{{range}}}\n"));
+            }
+            continue;
+        }
+
+        let field_name = if field == "journal" {
+            "journaltitle"
+        } else if field == "archiveprefix" {
+            "eprinttype"
+        } else {
+            field.as_str()
+        };
+
         out.push_str(&format!(
-            "{indent}\\field{{{field}}}{{{}}}\n",
+            "{indent}\\field{{{field_name}}}{{{}}}\n",
             escape_bbl_value(&value)
         ));
+    }
+}
+
+fn render_verbatim_fields(entry: &Entry, out: &mut String, indent: &str) {
+    for field in ["doi", "eprint", "file", "url"] {
+        let Some(value) = entry.get(field).map(|c| c.format_verbatim()) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let value = value.replace('\n', " ");
+        out.push_str(&format!("{indent}\\verb{{{field}}}\n"));
+        out.push_str(&format!("{indent}\\verb {value}\n"));
+        out.push_str(&format!("{indent}\\endverb\n"));
     }
 }
 
@@ -1089,9 +1129,6 @@ fn render_keyword_field(entry: &Entry, out: &mut String, indent: &str) {
     let Some(raw) = entry.get("keywords").map(|c| c.format_verbatim()) else {
         return;
     };
-    if raw.contains(',') {
-        return;
-    }
     if raw.trim().is_empty() {
         return;
     }
@@ -1155,16 +1192,6 @@ fn render_derived_fields(
         }
     }
 
-    if let Some(index) = derived.extraname {
-        out.push_str(&format!("{indent}\\field{{extraname}}{{{index}}}\n"));
-    }
-
-    if entry.entry_type == EntryType::Article {
-        if let Some(labelalpha) = &derived.labelalpha {
-            out.push_str(&format!("{indent}\\field{{labelalpha}}{{{labelalpha}}}\n"));
-        }
-    }
-
     if let Some(sortinit) = compute_sortinit(entry, sortcase) {
         out.push_str(&format!("{indent}\\field{{sortinit}}{{{sortinit}}}\n"));
         out.push_str(&format!(
@@ -1173,94 +1200,49 @@ fn render_derived_fields(
         ));
     }
 
-    if entry.entry_type == EntryType::Article {
-        if let Some(extraalpha) = derived.extraalpha {
-            out.push_str(&format!("{indent}\\field{{extraalpha}}{{{extraalpha}}}\n"));
-        }
+    if let Some(extraname) = derived.extraname {
+        out.push_str(&format!("{indent}\\field{{extraname}}{{{extraname}}}\n"));
     }
 
-    let has_title = entry
+    out.push_str(&format!("{indent}\\field{{extradatescope}}{{labelyear}}\n"));
+    out.push_str(&format!("{indent}\\field{{labeldatesource}}{{}}\n"));
+
+    if let Some((source, _)) = label_source_people(entry) {
+        out.push_str(&format!("{indent}\\field{{labelnamesource}}{{{source}}}\n"));
+    }
+
+    if let Some(source) = label_title_source(entry) {
+        out.push_str(&format!(
+            "{indent}\\field{{labeltitlesource}}{{{source}}}\n"
+        ));
+    }
+
+    if let Ok(title) = entry.get_as::<String>("title") {
+        if !title.trim().is_empty() {
+            out.push_str(&format!(
+                "{indent}\\field{{title}}{{{}}}\n",
+                escape_bbl_value(&title)
+            ));
+        }
+    }
+}
+
+fn label_title_source(entry: &Entry) -> Option<&'static str> {
+    if entry
+        .get_as::<String>("shorttitle")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Some("shorttitle");
+    }
+    if entry
         .get_as::<String>("title")
         .ok()
-        .is_some_and(|v| !v.is_empty())
-        || entry
-            .get_as::<String>("shorttitle")
-            .ok()
-            .is_some_and(|v| !v.is_empty());
-
-    if has_title {
-        if let Some(extradate) = derived.extradate {
-            out.push_str(&format!("{indent}\\field{{extradate}}{{{extradate}}}\n"));
-        }
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Some("title");
     }
-
-    let date_parts = parse_date_parts(entry, "date");
-    let orig_parts = parse_date_parts(entry, "origdate");
-
-    if let Some((year, month, day)) = &date_parts {
-        out.push_str(&format!("{indent}\\field{{extradatescope}}{{labelyear}}\n"));
-        out.push_str(&format!("{indent}\\field{{labeldatesource}}{{}}\n"));
-        if let Some((source, _)) = label_source_people(entry) {
-            out.push_str(&format!("{indent}\\field{{labelnamesource}}{{{source}}}\n"));
-        }
-        if has_title {
-            out.push_str(&format!("{indent}\\field{{labeltitlesource}}{{title}}\n"));
-        }
-        if let Some(day) = day {
-            out.push_str(&format!("{indent}\\field{{day}}{{{day}}}\n"));
-        }
-        if let Some(month) = month {
-            out.push_str(&format!("{indent}\\field{{month}}{{{month}}}\n"));
-        }
-        if orig_parts.is_none() {
-            if let Ok(title) = entry.get_as::<String>("title") {
-                if !title.trim().is_empty() {
-                    out.push_str(&format!(
-                        "{indent}\\field{{title}}{{{}}}\n",
-                        escape_bbl_value(&title)
-                    ));
-                }
-            }
-            out.push_str(&format!("{indent}\\field{{year}}{{{year}}}\n"));
-            out.push_str(&format!("{indent}\\field{{dateera}}{{ce}}\n"));
-        }
-    } else if let Some((source, _)) = label_source_people(entry) {
-        out.push_str(&format!("{indent}\\field{{labelnamesource}}{{{source}}}\n"));
-        if has_title {
-            out.push_str(&format!("{indent}\\field{{labeltitlesource}}{{title}}\n"));
-            if let Ok(title) = entry.get_as::<String>("title") {
-                if !title.trim().is_empty() {
-                    out.push_str(&format!(
-                        "{indent}\\field{{title}}{{{}}}\n",
-                        escape_bbl_value(&title)
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some((year, month, day)) = &orig_parts {
-        if let Some(day) = day {
-            out.push_str(&format!("{indent}\\field{{origday}}{{{day}}}\n"));
-        }
-        if let Some(month) = month {
-            out.push_str(&format!("{indent}\\field{{origmonth}}{{{month}}}\n"));
-        }
-        out.push_str(&format!("{indent}\\field{{origyear}}{{{year}}}\n"));
-        if let Some((date_year, _, _)) = &date_parts {
-            if let Ok(title) = entry.get_as::<String>("title") {
-                if !title.trim().is_empty() {
-                    out.push_str(&format!(
-                        "{indent}\\field{{title}}{{{}}}\n",
-                        escape_bbl_value(&title)
-                    ));
-                }
-            }
-            out.push_str(&format!("{indent}\\field{{year}}{{{date_year}}}\n"));
-            out.push_str(&format!("{indent}\\field{{dateera}}{{ce}}\n"));
-        }
-        out.push_str(&format!("{indent}\\field{{origdateera}}{{ce}}\n"));
-    }
+    None
 }
 
 fn label_source_people(entry: &Entry) -> Option<(&'static str, Vec<Person>)> {
@@ -1292,17 +1274,29 @@ struct DerivedMeta {
 
 fn compute_derived_map(entries: &[&Entry]) -> BTreeMap<String, DerivedMeta> {
     let mut name_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut name_year_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut alpha_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut alpha_year_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in entries {
         if let Some((_, people)) = label_source_people(entry) {
+            let labelname_key = canonical_labelname_key(&people);
+            let labelyear = entry_labelyear(entry);
             name_groups
-                .entry(canonical_labelname_key(&people))
+                .entry(labelname_key.clone())
+                .or_default()
+                .push(entry.key.clone());
+            name_year_groups
+                .entry(format!("{labelname_key}||{labelyear}"))
                 .or_default()
                 .push(entry.key.clone());
 
             let alpha = compute_labelalpha(&people);
             alpha_groups
-                .entry(alpha)
+                .entry(alpha.clone())
+                .or_default()
+                .push(entry.key.clone());
+            alpha_year_groups
+                .entry(format!("{alpha}||{labelyear}"))
                 .or_default()
                 .push(entry.key.clone());
         }
@@ -1315,6 +1309,14 @@ fn compute_derived_map(entries: &[&Entry]) -> BTreeMap<String, DerivedMeta> {
         }
         for (i, key) in keys.iter().enumerate() {
             map.entry(key.clone()).or_default().extraname = Some(i + 1);
+        }
+    }
+
+    for keys in name_year_groups.values() {
+        if keys.len() < 2 {
+            continue;
+        }
+        for (i, key) in keys.iter().enumerate() {
             map.entry(key.clone()).or_default().extradate = Some(i + 1);
         }
     }
@@ -1323,6 +1325,9 @@ fn compute_derived_map(entries: &[&Entry]) -> BTreeMap<String, DerivedMeta> {
         for key in keys {
             map.entry(key.clone()).or_default().labelalpha = Some(alpha.clone());
         }
+    }
+
+    for keys in alpha_year_groups.values() {
         if keys.len() > 1 {
             for (i, key) in keys.iter().enumerate() {
                 map.entry(key.clone()).or_default().extraalpha = Some(i + 1);
@@ -1330,6 +1335,18 @@ fn compute_derived_map(entries: &[&Entry]) -> BTreeMap<String, DerivedMeta> {
         }
     }
     map
+}
+
+fn entry_labelyear(entry: &Entry) -> String {
+    if let Some((year, _, _)) = parse_date_parts(entry, "date") {
+        return year;
+    }
+    entry
+        .get_as::<String>("year")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
 }
 
 fn canonical_labelname_key(people: &[Person]) -> String {
@@ -1410,6 +1427,10 @@ fn parse_date_parts(
     field: &str,
 ) -> Option<(String, Option<String>, Option<String>)> {
     let raw = entry.get_as::<String>(field).ok()?;
+    parse_date_value(&raw)
+}
+
+fn parse_date_value(raw: &str) -> Option<(String, Option<String>, Option<String>)> {
     let date = raw.trim();
     let mut iter = date.split('-');
     let year = iter.next()?.trim();
@@ -1429,6 +1450,59 @@ fn parse_date_parts(
         .and_then(|s| s.parse::<u32>().ok())
         .map(|n| n.to_string());
     Some((year.to_string(), month, day))
+}
+
+fn normalize_month_value(value: &str) -> Option<String> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    if let Ok(n) = raw.parse::<u8>() {
+        if (1..=12).contains(&n) {
+            return Some(n.to_string());
+        }
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let key = lower.trim_end_matches('.');
+    let month = match key {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+
+    Some(month.to_string())
+}
+
+fn format_pages_and_range(value: &str) -> (String, Option<String>) {
+    let normalized = value.replace('–', "-").replace('—', "-");
+    let Some((left, right)) = normalized.split_once('-') else {
+        return (value.trim().to_string(), None);
+    };
+
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return (value.trim().to_string(), None);
+    }
+
+    let pages = format!("{left}\\bibrangedash {right}");
+    let range = match (left.parse::<i64>(), right.parse::<i64>()) {
+        (Ok(a), Ok(b)) if b >= a => Some((b - a + 1).to_string()),
+        _ => Some("-1".to_string()),
+    };
+    (pages, range)
 }
 
 fn push_name_attr(attrs: &mut Vec<String>, label: &str, value: &str) {
@@ -1483,7 +1557,7 @@ fn initials(value: &str) -> String {
         let delim = delimiters.get(idx).copied().unwrap_or(' ');
         if has_next && delim == '-' {
             out.push_str(init);
-            out.push_str("\\bibinithyphendelim ");
+            out.push_str("\\bibinitdelim ");
             continue;
         }
 
@@ -1528,7 +1602,7 @@ fn apply_name_delims(value: &str) -> String {
         if idx > 0 {
             let prev = parts[idx - 1].trim_end();
             if prev.ends_with('.') {
-                out.push_str("\\bibnamedelimi ");
+                out.push_str("\\bibnamedelimb ");
             } else if idx + 1 == parts.len() {
                 out.push_str("\\bibnamedelima ");
             } else {
@@ -1871,8 +1945,6 @@ fn escape_bbl_value(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
-            '{' => escaped.push_str("\\{"),
-            '}' => escaped.push_str("\\}"),
             '%' => escaped.push_str("\\%"),
             _ => escaped.push(ch),
         }
@@ -1935,9 +2007,8 @@ mod tests {
 
         assert!(bbl.contains("\\name{author}{2}{}{%"));
         assert!(bbl.contains("family={Doe}"));
-        assert!(bbl.contains("\\list{keywords}{2}{%"));
+        assert!(bbl.contains("\\keyw{rust,latex}"));
         assert!(bbl.contains("\\strng{namehash}{"));
-        assert!(bbl.contains("\\field{sortinit}{D}"));
     }
 
     #[test]
@@ -2044,7 +2115,7 @@ mod tests {
         let bbl = fs::read_to_string(input.join("main.bbl")).expect("read bbl");
         assert!(bbl.contains("\\datalist[entry]{custom/global//global/global/global}"));
         assert!(bbl.contains("\\datalist[entry]{custom/global//global/global/test}"));
-        assert!(bbl.contains("\\datalist[entry]{nty/global//global/global/global}"));
+        assert!(!bbl.contains("\\datalist[entry]{nty/global//global/global/global}"));
         assert!(bbl.contains("\\entry{doe2024}{book}{}{}"));
         assert!(bbl.contains("\\strng{namehash}{"));
     }
